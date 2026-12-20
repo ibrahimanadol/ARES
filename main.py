@@ -11,7 +11,7 @@ from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-    QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QListWidget, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
 from dataset import StatsDialog, load_dataset, read_yolo, save_names
@@ -466,6 +466,7 @@ class MainWindow(QMainWindow):
         self._act(e, "Bu görseldeki tüm kutuları sil", self.clear_boxes)
         self._act(e, "Bu görselin etiket dosyasını sil", self.delete_label_file)
         e.addSeparator()
+        self._act(e, "Görseli başka bölüme taşı", self.move_to_split, "Ctrl+M")
         self._act(e, "Görseli sil (_silinen klasörüne taşı)", self.delete_image, "Ctrl+Shift+Delete")
         self._act(e, "Seçimi kaldır", lambda: self.select_box(-1), "Escape")
         self._act(e, "Seçili kutuyu sola kaydır (1px)", lambda: self.nudge(-1, 0), "Alt+Left")
@@ -568,6 +569,21 @@ class MainWindow(QMainWindow):
     def label_path(self, img: Path) -> Path:
         return self.lbl_map[img]
 
+    # ----- bölümler -----
+    def split_names(self) -> list[str]:
+        seen: list[str] = []
+        for p in self.all_imgs:
+            s = self.splits[p]
+            if s not in seen:
+                seen.append(s)
+        return seen
+
+    def split_dirs(self, split: str) -> tuple[Path, Path]:
+        for p in self.all_imgs:
+            if self.splits[p] == split:
+                return p.parent, self.label_path(p).parent
+        raise ValueError(split)
+
     # ----- filtre -----
     def rebuild_filter(self):
         prev = self.filter_box.currentData()
@@ -576,6 +592,9 @@ class MainWindow(QMainWindow):
         self.filter_box.addItem("Tümü", "all")
         self.filter_box.addItem("Etiketsiz", "unlabeled")
         self.filter_box.addItem("Boş (kutusuz)", "empty")
+        for sp in self.split_names():
+            n = sum(1 for p in self.all_imgs if self.splits[p] == sp)
+            self.filter_box.addItem(f"Bölüm: {sp} ({n})", f"split:{sp}")
         for i, n in enumerate(self.names):
             self.filter_box.addItem(f"Sınıf: {n}", f"cls:{i}")
         k = self.filter_box.findData(prev)
@@ -589,6 +608,8 @@ class MainWindow(QMainWindow):
             return not self.label_path(img).exists()
         if mode == "empty":
             return self.label_path(img).exists() and not self.counts.get(img)
+        if mode.startswith("split:"):
+            return self.splits.get(img) == mode[6:]
         if mode.startswith("cls:"):
             return self.counts.get(img, Counter()).get(int(mode[4:]), 0) > 0
         return True
@@ -624,7 +645,7 @@ class MainWindow(QMainWindow):
         if img in self.images:
             self.goto(self.images.index(img))
 
-    # ----- gezinme özellikleri -----
+    # ----- gezinme -----
     def go_to_page(self):
         n = len(self.images)
         if n == 0:
@@ -713,6 +734,46 @@ class MainWindow(QMainWindow):
                 return
         self.statusBar().showMessage("Sonraki etiketsiz görsel yok", 3000)
 
+    def move_to_split(self):
+        if self.idx < 0:
+            return
+        img = self.images[self.idx]
+        cur = self.splits[img]
+        targets = [s for s in self.split_names() if s != cur]
+        if not targets:
+            QMessageBox.information(self, "Bilgi", "Taşınacak başka bölüm yok.")
+            return
+        ch, ok = QInputDialog.getItem(self, "Bölüme taşı", f"Mevcut: {cur}. Hedef bölüm:",
+                                      targets, 0, False)
+        if not ok:
+            return
+        img_dir, lbl_dir = self.split_dirs(ch)
+        new_img = img_dir / img.name
+        if new_img.exists():
+            QMessageBox.warning(self, "Hata", f"Hedefte aynı isimde görsel var: {new_img.name}")
+            return
+        self.save_current()
+        lp = self.label_path(img)
+        new_lbl = lbl_dir / lp.name
+        img_dir.mkdir(parents=True, exist_ok=True)
+        lbl_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(img), str(new_img))
+        if lp.exists():
+            shutil.move(str(lp), str(new_lbl))
+
+        counts = self.counts.pop(img, Counter())
+        self.all_imgs = [new_img if p == img else p for p in self.all_imgs]
+        self.lbl_map.pop(img, None)
+        self.lbl_map[new_img] = new_lbl
+        self.splits.pop(img, None)
+        self.splits[new_img] = ch
+        self.counts[new_img] = counts
+        self.undo_stack.clear()
+        self.idx = -1
+        self.rebuild_filter()
+        self.apply_filter()
+        self.statusBar().showMessage(f"{img.name} → {ch}", 4000)
+
     def delete_image(self):
         if self.idx < 0:
             return
@@ -735,6 +796,7 @@ class MainWindow(QMainWindow):
         self.lbl_map.pop(img, None)
         self.splits.pop(img, None)
         self.counts.pop(img, None)
+        self.rebuild_filter()
         self.refresh_img_list()
         if self.images:
             self.goto(min(idx, len(self.images) - 1))
@@ -1168,10 +1230,17 @@ class MainWindow(QMainWindow):
     # ----- durum çubuğu -----
     def update_status(self):
         done = sum(1 for p in self.all_imgs if self.label_path(p).exists()) if self.all_imgs else 0
-        cur = f"{self.idx + 1}/{len(self.images)}" if 0 <= self.idx < len(self.images) else "-"
+        cur_img = self.images[self.idx] if 0 <= self.idx < len(self.images) else None
+        cur = f"{self.idx + 1}/{len(self.images)}" if cur_img else "-"
+        sp_txt = ""
+        if cur_img:
+            sp = self.splits[cur_img]
+            sp_all = [p for p in self.all_imgs if self.splits[p] == sp]
+            sp_done = sum(1 for p in sp_all if self.label_path(p).exists())
+            sp_txt = f"Bölüm: {sp} ({sp_done}/{len(sp_all)})  |  "
         cls = self.names[self.canvas.active_cls] if 0 <= self.canvas.active_cls < len(self.names) else "-"
         self.lbl_info.setText(
-            f"Görsel {cur}  |  Kutu: {len(self.canvas.boxes)}  |  Aktif sınıf: {cls}  |  "
+            f"{sp_txt}Görsel {cur}  |  Kutu: {len(self.canvas.boxes)}  |  Aktif sınıf: {cls}  |  "
             f"İşlenen: {done}/{len(self.all_imgs)}"
         )
 
