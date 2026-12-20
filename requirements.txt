@@ -1,0 +1,5 @@
+PySide6>=6.6
+numpy
+opencv-python-headless
+# Otomatik etiketleme için (isteğe bağlı):
+# ultralytics
