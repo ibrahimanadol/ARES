@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""ARES - YOLO için manuel etiketleme aracı (PySide6)."""
+"""ARES - YOLO manuel etiketleme aracı (PySide6)."""
 import sys
 import json
 import shutil
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QPointF, QRectF, Signal
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
-    QListWidget, QMainWindow, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+    QListWidget, QMainWindow, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
+
+from dataset import StatsDialog, load_dataset, read_yolo, save_names
 
 APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 CFG_PATH = APP_DIR / "ares_config.json"
-IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 TRASH = "_silinen"
 HANDLE_R = 10
+MAX_RECENT_DS = 10
+MAX_RECENT_EDITS = 30
 
 
 # ---------- Yardımcılar ----------
@@ -33,12 +37,6 @@ def save_cfg(cfg: dict) -> None:
         CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
-
-
-def read_names(path: Path) -> list[str]:
-    if not path.exists():
-        return []
-    return [l.strip() for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
 def color_for(cls: int) -> QColor:
@@ -72,7 +70,7 @@ def parse_label(path: Path, w: int, h: int) -> list[Box]:
             xc, yc, bw, bh = v
             x1, x2 = (xc - bw / 2) * w, (xc + bw / 2) * w
             y1, y2 = (yc - bh / 2) * h, (yc + bh / 2) * h
-        else:  # segmentasyon poligonu -> kapsayan kutu
+        else:
             xs, ys = v[0::2], v[1::2]
             x1, x2 = min(xs) * w, max(xs) * w
             y1, y2 = min(ys) * h, max(ys) * h
@@ -95,9 +93,9 @@ def write_label(path: Path, boxes: list[Box], w: int, h: int) -> None:
 
 # ---------- Tuval ----------
 class Canvas(QWidget):
-    changed = Signal()        # kutular değişti (kaydet)
-    edit_started = Signal()   # değişiklik başlıyor (geri al için anlık görüntü)
-    selected = Signal(int)    # kullanıcı bir kutuya tıkladı
+    changed = Signal()
+    edit_started = Signal()
+    selected = Signal(int)
 
     def __init__(self, names: list[str]):
         super().__init__()
@@ -110,6 +108,7 @@ class Canvas(QWidget):
         self.scale = 1.0
         self.off = QPointF(0, 0)
         self.need_fit = False
+        self.show_labels = True
         self.mode = None
         self.start = QPointF()
         self.start_off = QPointF()
@@ -117,7 +116,6 @@ class Canvas(QWidget):
         self.anchor = QPointF()
         self.draft: QRectF | None = None
 
-    # --- görsel yönetimi ---
     def set_image(self, path: Path) -> bool:
         pm = QPixmap(str(path))
         if pm.isNull():
@@ -155,7 +153,6 @@ class Canvas(QWidget):
     def label_name(self, cls: int) -> str:
         return self.names[cls] if 0 <= cls < len(self.names) else str(cls)
 
-    # --- koordinat dönüşümleri ---
     def to_img(self, p: QPointF) -> QPointF:
         return QPointF((p.x() - self.off.x()) / self.scale, (p.y() - self.off.y()) / self.scale)
 
@@ -189,14 +186,10 @@ class Canvas(QWidget):
                 return i
         return -1
 
-    # --- olaylar ---
-    def fit_event(self):
-        if self.need_fit:
-            self.fit()
-
     def resizeEvent(self, e):
         super().resizeEvent(e)
-        self.fit_event()
+        if self.need_fit:
+            self.fit()
 
     def wheelEvent(self, e):
         if self.pixmap is None:
@@ -249,7 +242,6 @@ class Canvas(QWidget):
             self.update()
             return
 
-        # boş alan -> yeni kutu çiz
         self.sel = -1
         self.selected.emit(-1)
         self.mode = "draw"
@@ -287,7 +279,6 @@ class Canvas(QWidget):
             self.update()
             return
 
-        # imleç şekli
         if self.pixmap is None:
             return
         h = self.hit_handle(wp)
@@ -318,13 +309,12 @@ class Canvas(QWidget):
         self.draft = None
         self.update()
 
-    # --- çizim ---
     def paintEvent(self, _):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(28, 28, 30))
         if self.pixmap is None:
             p.setPen(QColor(180, 180, 180))
-            p.drawText(self.rect(), Qt.AlignCenter, "Ctrl+O ile görsel klasörü açın")
+            p.drawText(self.rect(), Qt.AlignCenter, "Ctrl+O ile dataset klasörünü açın")
             p.end()
             return
         p.setRenderHint(QPainter.SmoothPixmapTransform)
@@ -342,11 +332,12 @@ class Canvas(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawRect(r)
 
-            name = self.label_name(b.cls)
-            tag = QRectF(r.left(), r.top() - 18, p.fontMetrics().horizontalAdvance(name) + 8, 18)
-            p.fillRect(tag, col)
-            p.setPen(QColor(0, 0, 0))
-            p.drawText(tag.adjusted(4, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, name)
+            if self.show_labels:
+                name = self.label_name(b.cls)
+                tag = QRectF(r.left(), r.top() - 18, p.fontMetrics().horizontalAdvance(name) + 8, 18)
+                p.fillRect(tag, col)
+                p.setPen(QColor(0, 0, 0))
+                p.drawText(tag.adjusted(4, 0, 0, 0), Qt.AlignVCenter | Qt.AlignLeft, name)
 
             if i == self.sel:
                 p.setPen(QPen(QColor(255, 255, 255), 1))
@@ -362,7 +353,7 @@ class Canvas(QWidget):
 
         if not self.names:
             p.setPen(QColor(255, 200, 80))
-            p.drawText(12, 24, "Önce sol/sağ panelden sınıf ekleyin")
+            p.drawText(12, 24, "Önce sağ panelden sınıf ekleyin")
         p.end()
 
 
@@ -373,13 +364,17 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("ARES – YOLO Etiketleyici")
         self.resize(1450, 880)
         self.cfg = load_cfg()
-        self.img_dir: Path | None = None
-        self.lbl_dir: Path | None = None
-        self.cls_path: Path | None = None
+        self.ds = None
+        self.all_imgs: list[Path] = []
         self.images: list[Path] = []
+        self.lbl_map: dict[Path, Path] = {}
+        self.splits: dict[Path, str] = {}
+        self.counts: dict[Path, Counter] = {}
         self.idx = -1
         self.names: list[str] = []
         self.undo_stack: list[list[Box]] = []
+        self.clip: list[Box] = []
+        self.clip_size = (0, 0)
         self.model = None
 
         self.canvas = Canvas(self.names)
@@ -388,10 +383,17 @@ class MainWindow(QMainWindow):
         self.canvas.edit_started.connect(self.push_undo)
         self.canvas.selected.connect(self.select_box)
 
+        self.filter_box = QComboBox()
+        self.filter_box.currentIndexChanged.connect(lambda *_: self.apply_filter())
         self.img_list = QListWidget()
         self.img_list.currentRowChanged.connect(self.goto)
+        lw = QWidget()
+        lv = QVBoxLayout(lw)
+        lv.addWidget(QLabel("Filtre"))
+        lv.addWidget(self.filter_box)
+        lv.addWidget(self.img_list)
         left = QDockWidget("Görseller")
-        left.setWidget(self.img_list)
+        left.setWidget(lw)
         self.addDockWidget(Qt.LeftDockWidgetArea, left)
 
         self.cls_list = QListWidget()
@@ -401,20 +403,22 @@ class MainWindow(QMainWindow):
 
         rw = QWidget()
         v = QVBoxLayout(rw)
-        v.addWidget(QLabel("Sınıflar (tık: aktif sınıf / seçili kutuya uygula)"))
+        v.addWidget(QLabel("Sınıflar (sayı = toplam kutu)"))
         v.addWidget(self.cls_list)
         r1 = QHBoxLayout()
-        b_add = QPushButton("Ekle"); b_ren = QPushButton("Yeniden adlandır")
+        b_add = QPushButton("Ekle")
+        b_ren = QPushButton("Yeniden adlandır")
         r1.addWidget(b_add); r1.addWidget(b_ren)
         v.addLayout(r1)
         v.addWidget(QLabel("Kutular"))
         v.addWidget(self.box_list)
         r2 = QHBoxLayout()
-        b_del = QPushButton("Seçiliyi sil"); b_clr = QPushButton("Tümünü sil")
+        b_del = QPushButton("Seçiliyi sil")
+        b_clr = QPushButton("Tümünü sil")
         r2.addWidget(b_del); r2.addWidget(b_clr)
         v.addLayout(r2)
         b_add.clicked.connect(self.add_class)
-        b_ren.clicked.connect(self.rename_class)
+        b_ren.clicked.connect(self.rename_class_dialog)
         b_del.clicked.connect(self.delete_selected)
         b_clr.clicked.connect(self.clear_boxes)
         right = QDockWidget("Etiketler")
@@ -426,9 +430,10 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.lbl_info)
         self.statusBar().showMessage("Hazır")
 
+        self.rebuild_filter()
         last = self.cfg.get("last")
         if last and Path(last).is_dir():
-            self.set_images_dir(Path(last))
+            self.set_dataset(Path(last))
 
     # ----- menü & kısayollar -----
     def _act(self, menu, text, slot, keys=None):
@@ -443,91 +448,233 @@ class MainWindow(QMainWindow):
 
     def build_menu(self):
         mb = self.menuBar()
+
         f = mb.addMenu("Dosya")
-        self._act(f, "Görsel klasörü aç", self.open_folder, "Ctrl+O")
-        self._act(f, "Etiket klasörünü seç", self.pick_labels_dir)
-        self._act(f, "classes.txt yükle", self.load_classes_file)
+        self._act(f, "Dataset klasörünü aç", self.open_folder, "Ctrl+O")
+        self.recent_menu = f.addMenu("Son açılan datasetler")
+        self.recent_menu.aboutToShow.connect(self.fill_recent_menu)
         self._act(f, "Kaydet", self.save_current, "Ctrl+S")
         f.addSeparator()
         self._act(f, "Çıkış", self.close, "Ctrl+Q")
 
         e = mb.addMenu("Düzenle")
         self._act(e, "Geri al", self.undo, "Ctrl+Z")
+        self._act(e, "Kutuları kopyala", self.copy_boxes, "Ctrl+Shift+C")
+        self._act(e, "Kutuları yapıştır", self.paste_boxes, "Ctrl+Shift+V")
+        self._act(e, "Seçili kutuyu çoğalt", self.duplicate_selected, "Ctrl+D")
         self._act(e, "Seçili kutuyu sil", self.delete_selected, ["Delete", "Backspace"])
         self._act(e, "Bu görseldeki tüm kutuları sil", self.clear_boxes)
         self._act(e, "Bu görselin etiket dosyasını sil", self.delete_label_file)
         e.addSeparator()
         self._act(e, "Görseli sil (_silinen klasörüne taşı)", self.delete_image, "Ctrl+Shift+Delete")
         self._act(e, "Seçimi kaldır", lambda: self.select_box(-1), "Escape")
+        self._act(e, "Seçili kutuyu sola kaydır (1px)", lambda: self.nudge(-1, 0), "Alt+Left")
+        self._act(e, "Seçili kutuyu sağa kaydır (1px)", lambda: self.nudge(1, 0), "Alt+Right")
+        self._act(e, "Seçili kutuyu yukarı kaydır (1px)", lambda: self.nudge(0, -1), "Alt+Up")
+        self._act(e, "Seçili kutuyu aşağı kaydır (1px)", lambda: self.nudge(0, 1), "Alt+Down")
+        self._act(e, "Seçili kutuyu sola kaydır (10px)", lambda: self.nudge(-10, 0), "Alt+Shift+Left")
+        self._act(e, "Seçili kutuyu sağa kaydır (10px)", lambda: self.nudge(10, 0), "Alt+Shift+Right")
+        self._act(e, "Seçili kutuyu yukarı kaydır (10px)", lambda: self.nudge(0, -10), "Alt+Shift+Up")
+        self._act(e, "Seçili kutuyu aşağı kaydır (10px)", lambda: self.nudge(0, 10), "Alt+Shift+Down")
 
         g = mb.addMenu("Gezinme")
         self._act(g, "Önceki görsel", lambda: self.goto(self.idx - 1), ["A", "Left"])
         self._act(g, "Sonraki görsel", lambda: self.goto(self.idx + 1), ["D", "Right"])
         self._act(g, "Sonraki etiketsiz görsel", self.next_unlabeled, "N")
+        self._act(g, "Sayfaya git (görsel numarası)", self.go_to_page, "Ctrl+G")
+        self._act(g, "Ada göre bul", self.find_image, "Ctrl+F")
+        self._act(g, "Son düzenlenen görseller", self.show_recent_edits, "Ctrl+E")
 
-        s = mb.addMenu("Sınıf kısayolları")
+        gv = mb.addMenu("Görünüm")
+        self._act(gv, "Etiketleri gizle / göster", self.toggle_labels, "H")
+        self._act(gv, "Görseli sığdır", lambda: self.canvas.fit(), "F")
+
+        s = mb.addMenu("Sınıf")
         for n in range(1, 10):
-            self._act(s, f"Sınıf {n}", lambda n=n: self.apply_class(n - 1), str(n))
+            self._act(s, f"Sınıf {n} uygula", lambda n=n: self.apply_class(n - 1), str(n))
+        s.addSeparator()
+        self._act(s, "Seçili sınıfı yeniden adlandır", self.rename_class_dialog, "Ctrl+R")
+        self._act(s, "Sınıfı başka sınıfa birleştir (tüm dataset)", self.merge_class)
+        self._act(s, "Sınıfı tüm datasetten sil", self.delete_class)
 
         t = mb.addMenu("Araçlar")
+        self._act(t, "Dataset istatistikleri", self.show_stats, "Ctrl+I")
         self._act(t, "YOLO modeli seç (.pt)", self.pick_model)
         self._act(t, "Bu görseli otomatik etiketle", self.auto_label_current, "Ctrl+L")
         self._act(t, "Etiketsizleri toplu otomatik etiketle", self.auto_label_all)
 
-    # ----- klasör & görsel -----
-    def open_folder(self):
-        d = QFileDialog.getExistingDirectory(self, "Görsel klasörü", self.cfg.get("last", str(APP_DIR)))
-        if d:
-            self.set_images_dir(Path(d))
+    def fill_recent_menu(self):
+        self.recent_menu.clear()
+        paths = [p for p in self.cfg.get("recent", []) if Path(p).is_dir()]
+        if not paths:
+            a = QAction("(boş)", self); a.setEnabled(False); self.recent_menu.addAction(a)
+            return
+        for p in paths:
+            a = QAction(p, self)
+            a.triggered.connect(lambda _=False, p=p: self.set_dataset(Path(p)))
+            self.recent_menu.addAction(a)
 
-    def set_images_dir(self, d: Path):
-        self.img_dir = d
-        self.lbl_dir = d.parent / "labels" if d.name.lower() == "images" else d / "labels"
-        self.images = sorted((p for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMG_EXT),
-                             key=lambda p: p.name.lower())
-        root = self.lbl_dir.parent
-        self.cls_path = root / "classes.txt"
-        if not self.cls_path.exists() and (d / "classes.txt").exists():
-            self.cls_path = d / "classes.txt"
-        self.names[:] = read_names(self.cls_path)
-        self.cfg["last"] = str(d)
+    def add_recent(self, root: Path):
+        s = str(root)
+        rec = [x for x in self.cfg.get("recent", []) if x != s]
+        rec.insert(0, s)
+        self.cfg["recent"] = rec[:MAX_RECENT_DS]
+
+    def mark_edited(self, img: Path):
+        s = str(img)
+        rec = [x for x in self.cfg.get("recent_edits", []) if x != s]
+        rec.insert(0, s)
+        self.cfg["recent_edits"] = rec[:MAX_RECENT_EDITS]
         save_cfg(self.cfg)
+
+    # ----- dataset yükleme -----
+    def open_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Dataset klasörü (data.yaml olan)",
+                                             self.cfg.get("last", str(APP_DIR)))
+        if d:
+            self.set_dataset(Path(d))
+
+    def set_dataset(self, root: Path):
+        try:
+            ds = load_dataset(root)
+        except Exception as ex:
+            QMessageBox.warning(self, "Hata", f"Dataset okunamadı:\n{ex}")
+            return
+        self.save_current()
+        self.ds = ds
+        self.all_imgs = [it.img for it in ds.items]
+        self.lbl_map = {it.img: it.lbl for it in ds.items}
+        self.splits = {it.img: it.split for it in ds.items}
+        self.names[:] = ds.names
+        self.cfg["last"] = str(root)
+        self.add_recent(root)
+        save_cfg(self.cfg)
+        self.setWindowTitle(f"ARES – {root.name}")
+        self.idx = -1
+        self.undo_stack.clear()
+        self.recount()
+        self.rebuild_filter()
+        self.refresh_classes()
+        self.apply_filter()
+        last_img = self.cfg.get("last_img")
+        if last_img and Path(last_img) in self.lbl_map:
+            self.open_image_path(Path(last_img))
+        if not self.images:
+            self.statusBar().showMessage("Görsel bulunamadı", 4000)
+
+    def recount(self):
+        self.counts = {p: Counter(r[0] for r in read_yolo(self.lbl_map[p])) for p in self.all_imgs}
+
+    def label_path(self, img: Path) -> Path:
+        return self.lbl_map[img]
+
+    # ----- filtre -----
+    def rebuild_filter(self):
+        prev = self.filter_box.currentData()
+        self.filter_box.blockSignals(True)
+        self.filter_box.clear()
+        self.filter_box.addItem("Tümü", "all")
+        self.filter_box.addItem("Etiketsiz", "unlabeled")
+        self.filter_box.addItem("Boş (kutusuz)", "empty")
+        for i, n in enumerate(self.names):
+            self.filter_box.addItem(f"Sınıf: {n}", f"cls:{i}")
+        k = self.filter_box.findData(prev)
+        self.filter_box.setCurrentIndex(k if k >= 0 else 0)
+        self.filter_box.blockSignals(False)
+
+    def passes(self, img: Path, mode: str) -> bool:
+        if mode == "all":
+            return True
+        if mode == "unlabeled":
+            return not self.label_path(img).exists()
+        if mode == "empty":
+            return self.label_path(img).exists() and not self.counts.get(img)
+        if mode.startswith("cls:"):
+            return self.counts.get(img, Counter()).get(int(mode[4:]), 0) > 0
+        return True
+
+    def apply_filter(self):
+        self.save_current()
+        cur = self.images[self.idx] if 0 <= self.idx < len(self.images) else None
+        mode = self.filter_box.currentData() or "all"
+        self.images = [p for p in self.all_imgs if self.passes(p, mode)]
+        if cur is not None and cur in self.images:
+            self.idx = self.images.index(cur)
+            self.refresh_img_list()
+            self.update_status()
+            return
         self.idx = -1
         self.refresh_img_list()
-        self.refresh_classes()
         if self.images:
             self.goto(0)
         else:
             self.canvas.clear()
             self.refresh_boxes()
             self.update_status()
-            self.statusBar().showMessage("Bu klasörde görsel yok", 4000)
+            self.statusBar().showMessage("Bu filtrede görsel yok", 3000)
 
-    def pick_labels_dir(self):
-        if self.img_dir is None:
+    def open_image_path(self, img: Path):
+        if img not in self.all_imgs:
             return
-        d = QFileDialog.getExistingDirectory(self, "Etiket klasörü", str(self.lbl_dir))
-        if d:
-            self.lbl_dir = Path(d)
-            self.refresh_img_list()
-            if self.idx >= 0:
-                self.goto(self.idx)
+        if img not in self.images:
+            self.filter_box.blockSignals(True)
+            self.filter_box.setCurrentIndex(0)
+            self.filter_box.blockSignals(False)
+            self.apply_filter()
+        if img in self.images:
+            self.goto(self.images.index(img))
 
-    def label_path(self, img: Path) -> Path:
-        return self.lbl_dir / (img.stem + ".txt")
+    # ----- gezinme özellikleri -----
+    def go_to_page(self):
+        n = len(self.images)
+        if n == 0:
+            return
+        v, ok = QInputDialog.getInt(self, "Sayfaya git", f"Görsel numarası (1-{n}):",
+                                    max(1, self.idx + 1), 1, n)
+        if ok:
+            self.goto(v - 1)
 
+    def find_image(self):
+        q, ok = QInputDialog.getText(self, "Ada göre bul", "Dosya adı içinde:")
+        q = q.strip().lower()
+        if not ok or not q:
+            return
+        hits = [p for p in self.all_imgs if q in p.name.lower()]
+        if not hits:
+            self.statusBar().showMessage("Eşleşen görsel yok", 3000)
+            return
+        self.statusBar().showMessage(f"{len(hits)} eşleşme, ilki açılıyor", 3000)
+        self.open_image_path(hits[0])
+
+    def show_recent_edits(self):
+        items = [p for p in self.cfg.get("recent_edits", []) if Path(p) in self.lbl_map]
+        if not items:
+            self.statusBar().showMessage("Henüz düzenlenmiş görsel yok", 3000)
+            return
+        choice, ok = QInputDialog.getItem(self, "Son düzenlenen görseller", "Görsel:", items, 0, False)
+        if ok:
+            self.open_image_path(Path(choice))
+
+    def toggle_labels(self):
+        self.canvas.show_labels = not self.canvas.show_labels
+        self.canvas.update()
+
+    # ----- görsel listesi -----
     def status_text(self, img: Path) -> str:
-        lp = self.label_path(img)
-        if not lp.exists():
+        if not self.label_path(img).exists():
             return "·  "
-        return "✓  " if lp.read_text(encoding="utf-8", errors="ignore").strip() else "∅  "
+        return "✓  " if self.counts.get(img) else "∅  "
+
+    def item_text(self, i: int) -> str:
+        img = self.images[i]
+        return f"{self.status_text(img)}[{self.splits[img]}] {img.name}"
 
     def refresh_img_list(self):
         self.img_list.blockSignals(True)
         self.img_list.clear()
-        for p in self.images:
-            self.img_list.addItem(self.status_text(p) + p.name)
-        if self.idx >= 0:
+        for i in range(len(self.images)):
+            self.img_list.addItem(self.item_text(i))
+        if 0 <= self.idx < len(self.images):
             self.img_list.setCurrentRow(self.idx)
         self.img_list.blockSignals(False)
         self.update_status()
@@ -535,7 +682,7 @@ class MainWindow(QMainWindow):
     def refresh_item(self, i: int):
         it = self.img_list.item(i)
         if it:
-            it.setText(self.status_text(self.images[i]) + self.images[i].name)
+            it.setText(self.item_text(i))
         self.update_status()
 
     def goto(self, i: int):
@@ -550,12 +697,14 @@ class MainWindow(QMainWindow):
         self.canvas.boxes[:] = parse_label(self.label_path(img), w, h)
         self.canvas.sel = -1
         self.undo_stack.clear()
+        self.cfg["last_img"] = str(img)
+        save_cfg(self.cfg)
         self.img_list.blockSignals(True)
         self.img_list.setCurrentRow(i)
         self.img_list.blockSignals(False)
         self.refresh_boxes()
         self.update_status()
-        self.statusBar().showMessage(img.name, 3000)
+        self.statusBar().showMessage(f"{img.name}  ({i + 1}/{len(self.images)})", 3000)
 
     def next_unlabeled(self):
         for i in range(self.idx + 1, len(self.images)):
@@ -571,17 +720,21 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "Görseli sil",
                                 f"{img.name} '{TRASH}' klasörüne taşınsın mı? Etiketi de taşınır.") != QMessageBox.Yes:
             return
-        trash = self.img_dir / TRASH
+        trash = img.parent / TRASH
         trash.mkdir(exist_ok=True)
         shutil.move(str(img), str(trash / img.name))
         lp = self.label_path(img)
         if lp.exists():
-            lt = self.lbl_dir / TRASH
-            lt.mkdir(parents=True, exist_ok=True)
+            lt = lp.parent / TRASH
+            lt.mkdir(exist_ok=True)
             shutil.move(str(lp), str(lt / lp.name))
         idx = self.idx
-        self.idx = -1  # kaydetmeyi engelle
-        del self.images[idx]
+        self.idx = -1
+        self.images.pop(idx)
+        self.all_imgs.remove(img)
+        self.lbl_map.pop(img, None)
+        self.splits.pop(img, None)
+        self.counts.pop(img, None)
         self.refresh_img_list()
         if self.images:
             self.goto(min(idx, len(self.images) - 1))
@@ -593,16 +746,20 @@ class MainWindow(QMainWindow):
     # ----- kaydetme & kutular -----
     def on_changed(self):
         self.save_current()
+        if 0 <= self.idx < len(self.images):
+            self.mark_edited(self.images[self.idx])
         self.refresh_boxes()
         self.canvas.update()
 
     def save_current(self):
-        if self.idx < 0:
+        if self.idx < 0 or self.idx >= len(self.images):
             return
         img = self.images[self.idx]
         w, h = self.canvas.img_size()
         write_label(self.label_path(img), self.canvas.boxes, w, h)
+        self.counts[img] = Counter(b.cls for b in self.canvas.boxes)
         self.refresh_item(self.idx)
+        self.refresh_class_counts()
 
     def push_undo(self):
         snap = [replace(b) for b in self.canvas.boxes]
@@ -616,6 +773,55 @@ class MainWindow(QMainWindow):
             return
         self.canvas.boxes[:] = self.undo_stack.pop()
         self.canvas.sel = -1
+        self.on_changed()
+
+    def copy_boxes(self):
+        if self.idx < 0:
+            return
+        self.clip = [replace(b) for b in self.canvas.boxes]
+        self.clip_size = self.canvas.img_size()
+        self.statusBar().showMessage(f"{len(self.clip)} kutu kopyalandı", 3000)
+
+    def paste_boxes(self):
+        if self.idx < 0 or not self.clip:
+            return
+        self.push_undo()
+        w, h = self.canvas.img_size()
+        sw, sh = self.clip_size
+        sx = w / sw if sw else 1.0
+        sy = h / sh if sh else 1.0
+        for b in self.clip:
+            self.canvas.boxes.append(Box(b.cls, b.x1 * sx, b.y1 * sy, b.x2 * sx, b.y2 * sy))
+        self.canvas.sel = -1
+        self.on_changed()
+
+    def duplicate_selected(self):
+        i = self.canvas.sel
+        if i < 0 or self.idx < 0:
+            return
+        self.push_undo()
+        b = self.canvas.boxes[i]
+        iw, ih = self.canvas.img_size()
+        w, h = b.x2 - b.x1, b.y2 - b.y1
+        x1 = max(0.0, min(b.x1 + 10, iw - w))
+        y1 = max(0.0, min(b.y1 + 10, ih - h))
+        self.canvas.boxes.append(Box(b.cls, x1, y1, x1 + w, y1 + h))
+        self.canvas.sel = len(self.canvas.boxes) - 1
+        self.on_changed()
+
+    def nudge(self, dx: float, dy: float):
+        i = self.canvas.sel
+        if i < 0 or self.idx < 0:
+            return
+        b = self.canvas.boxes[i]
+        iw, ih = self.canvas.img_size()
+        w, h = b.x2 - b.x1, b.y2 - b.y1
+        x1 = min(max(b.x1 + dx, 0), iw - w)
+        y1 = min(max(b.y1 + dy, 0), ih - h)
+        if x1 == b.x1 and y1 == b.y1:
+            return
+        self.push_undo()
+        b.x1, b.y1, b.x2, b.y2 = x1, y1, x1 + w, y1 + h
         self.on_changed()
 
     def select_box(self, i: int):
@@ -670,21 +876,40 @@ class MainWindow(QMainWindow):
         self.push_undo()
         self.canvas.boxes.clear()
         self.canvas.sel = -1
+        self.counts[self.images[self.idx]] = Counter()
         self.refresh_boxes()
         self.refresh_item(self.idx)
+        self.refresh_class_counts()
         self.canvas.update()
 
     # ----- sınıflar -----
-    def class_name_safe(self, cls: int) -> str:
-        return self.names[cls] if 0 <= cls < len(self.names) else str(cls)
+    def class_totals(self) -> list[int]:
+        tot = [0] * len(self.names)
+        for c in self.counts.values():
+            for k, v in c.items():
+                if 0 <= k < len(tot):
+                    tot[k] += v
+        return tot
 
     def refresh_classes(self):
         self.cls_list.blockSignals(True)
         self.cls_list.clear()
+        tot = self.class_totals()
         for i, n in enumerate(self.names):
-            self.cls_list.addItem(f"[{i + 1}] {n}")
+            self.cls_list.addItem(f"[{i + 1}] {n}  ({tot[i]})")
         self.cls_list.blockSignals(False)
         self.sync_class_list()
+
+    def refresh_all_class_ui(self):
+        self.refresh_classes()
+        self.rebuild_filter()
+
+    def refresh_class_counts(self):
+        tot = self.class_totals()
+        for i, n in enumerate(self.names):
+            it = self.cls_list.item(i)
+            if it:
+                it.setText(f"[{i + 1}] {n}  ({tot[i]})")
 
     def sync_class_list(self):
         self.cls_list.blockSignals(True)
@@ -705,6 +930,10 @@ class MainWindow(QMainWindow):
         self.sync_class_list()
         self.canvas.update()
 
+    def save_classes(self):
+        if self.ds is not None:
+            save_names(self.ds, self.names)
+
     def add_class(self):
         name, ok = QInputDialog.getText(self, "Sınıf ekle", "Sınıf adı:")
         name = name.strip()
@@ -715,34 +944,123 @@ class MainWindow(QMainWindow):
             return
         self.names.append(name)
         self.save_classes()
-        self.refresh_classes()
+        self.refresh_all_class_ui()
         self.canvas.update()
 
-    def rename_class(self):
+    def rename_class_dialog(self):
         r = self.cls_list.currentRow()
-        if r < 0:
+        if r < 0 or r >= len(self.names):
+            QMessageBox.information(self, "Bilgi", "Önce bir sınıf seçin.")
             return
-        name, ok = QInputDialog.getText(self, "Yeniden adlandır", "Yeni ad:", text=self.names[r])
-        if ok and name.strip():
-            self.names[r] = name.strip()
-            self.save_classes()
-            self.refresh_classes()
-            self.canvas.update()
-
-    def save_classes(self):
-        if self.cls_path is None:
+        old = self.names[r]
+        new, ok = QInputDialog.getText(
+            self, "Sınıfı yeniden adlandır",
+            "Yeni ad (tüm görsellerde, data.yaml ve classes.txt'de değişir):", text=old)
+        new = new.strip()
+        if not ok or not new or new == old:
             return
-        self.cls_path.parent.mkdir(parents=True, exist_ok=True)
-        self.cls_path.write_text("\n".join(self.names) + ("\n" if self.names else ""), encoding="utf-8")
-
-    def load_classes_file(self):
-        p, _ = QFileDialog.getOpenFileName(self, "classes.txt seç", "", "Metin (*.txt)")
-        if not p:
+        if new in self.names:
+            QMessageBox.information(self, "Bilgi", "Bu isimde bir sınıf zaten var.")
             return
-        self.names[:] = read_names(Path(p))
+        n = self.class_totals()[r]
+        self.names[r] = new
         self.save_classes()
-        self.refresh_classes()
+        self.refresh_all_class_ui()
         self.canvas.update()
+        self.statusBar().showMessage(f"'{old}' → '{new}' ({n} kutu etkilendi)", 6000)
+
+    def pick_class(self, title: str) -> int | None:
+        if not self.names:
+            return None
+        items = [f"{i}: {n}" for i, n in enumerate(self.names)]
+        choice, ok = QInputDialog.getItem(self, title, "Sınıf:", items, 0, False)
+        if not ok:
+            return None
+        return int(choice.split(":")[0])
+
+    def rewrite_labels(self, fn):
+        """fn(eski_id) -> yeni_id veya None (satır silinir). Tüm etiket dosyalarına uygulanır."""
+        self.save_current()
+        for p in self.all_imgs:
+            lp = self.label_path(p)
+            if not lp.exists():
+                continue
+            out, changed = [], False
+            for line in lp.read_text(encoding="utf-8", errors="ignore").splitlines():
+                tok = line.split()
+                if not tok:
+                    continue
+                try:
+                    c = int(float(tok[0]))
+                except ValueError:
+                    out.append(line)
+                    continue
+                nc = fn(c)
+                if nc != c:
+                    changed = True
+                if nc is None:
+                    continue
+                tok[0] = str(nc)
+                out.append(" ".join(tok))
+            if changed:
+                lp.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
+        self.recount()
+        if 0 <= self.idx < len(self.images):
+            img = self.images[self.idx]
+            w, h = self.canvas.img_size()
+            self.canvas.boxes[:] = parse_label(self.label_path(img), w, h)
+            self.canvas.sel = -1
+        self.undo_stack.clear()
+
+    def drop_class_name(self, src: int):
+        self.names.pop(src)
+        self.save_classes()
+        self.canvas.active_cls = min(max(0, self.canvas.active_cls), max(0, len(self.names) - 1))
+        if self.canvas.active_cls == src:
+            self.canvas.active_cls = 0
+
+    def finish_class_op(self):
+        self.refresh_all_class_ui()
+        self.apply_filter()
+        self.refresh_boxes()
+        self.canvas.update()
+
+    def merge_class(self):
+        src = self.pick_class("Kaynak sınıf (silinecek)")
+        if src is None:
+            return
+        dst = self.pick_class("Hedef sınıf (kutular buraya taşınır)")
+        if dst is None or dst == src:
+            return
+        if QMessageBox.question(self, "Birleştir",
+                                f"'{self.names[src]}' tüm datasetten silinip '{self.names[dst]}' "
+                                "sınıfına taşınacak. Devam?") != QMessageBox.Yes:
+            return
+        target = dst if dst < src else dst - 1
+        self.rewrite_labels(lambda c: target if c == src else (c - 1 if c > src else c))
+        self.drop_class_name(src)
+        self.finish_class_op()
+        self.statusBar().showMessage("Sınıf birleştirildi", 5000)
+
+    def delete_class(self):
+        src = self.pick_class("Silinecek sınıf")
+        if src is None:
+            return
+        if QMessageBox.question(self, "Sınıfı sil",
+                                f"'{self.names[src]}' sınıfının TÜM kutuları tüm datasetten silinecek. "
+                                "Bu işlem geri alınamaz. Devam?") != QMessageBox.Yes:
+            return
+        self.rewrite_labels(lambda c: None if c == src else (c - 1 if c > src else c))
+        self.drop_class_name(src)
+        self.finish_class_op()
+        self.statusBar().showMessage("Sınıf silindi", 5000)
+
+    # ----- istatistik -----
+    def show_stats(self):
+        if self.ds is None:
+            return
+        self.save_current()
+        StatsDialog(self, self.ds.items, self.names).exec()
 
     # ----- otomatik etiketleme (YOLO .pt) -----
     def load_model(self) -> bool:
@@ -814,16 +1132,16 @@ class MainWindow(QMainWindow):
         boxes, _, _ = r
         self.push_undo()
         self.canvas.boxes.extend(boxes)
-        self.refresh_classes()
+        self.refresh_all_class_ui()
         self.on_changed()
 
     def auto_label_all(self):
-        if not self.images or not self.load_model():
+        if not self.all_imgs or not self.load_model():
             return
         conf = self.ask_conf()
         if conf is None:
             return
-        todo = [i for i, p in enumerate(self.images) if not self.label_path(p).exists()]
+        todo = [p for p in self.all_imgs if not self.label_path(p).exists()]
         if not todo:
             QMessageBox.information(self, "Bilgi", "Etiketsiz görsel yok.")
             return
@@ -831,31 +1149,38 @@ class MainWindow(QMainWindow):
                                 f"{len(todo)} etiketsiz görsel otomatik etiketlensin mi?\n"
                                 "Mevcut etiketlere dokunulmaz.") != QMessageBox.Yes:
             return
+        self.save_current()
         done = 0
-        for n, i in enumerate(todo, 1):
+        for n, p in enumerate(todo, 1):
             self.statusBar().showMessage(f"Otomatik etiketleniyor {n}/{len(todo)}")
             QApplication.processEvents()
-            r = self.predict(self.images[i], conf)
+            r = self.predict(p, conf)
             if r is None:
                 continue
             boxes, w, h = r
-            write_label(self.label_path(self.images[i]), boxes, w, h)
+            write_label(self.label_path(p), boxes, w, h)
             done += 1
-        self.refresh_classes()
-        self.refresh_img_list()
-        if self.idx >= 0:
-            self.goto(self.idx)
+        self.recount()
+        self.refresh_all_class_ui()
+        self.apply_filter()
         self.statusBar().showMessage(f"{done} görsel etiketlendi", 6000)
 
     # ----- durum çubuğu -----
     def update_status(self):
-        done = sum(1 for p in self.images if self.label_path(p).exists()) if self.lbl_dir else 0
-        cur = f"{self.idx + 1}/{len(self.images)}" if self.idx >= 0 else "-"
-        cls = self.class_name_safe(self.canvas.active_cls) if self.names else "-"
+        done = sum(1 for p in self.all_imgs if self.label_path(p).exists()) if self.all_imgs else 0
+        cur = f"{self.idx + 1}/{len(self.images)}" if 0 <= self.idx < len(self.images) else "-"
+        cls = self.names[self.canvas.active_cls] if 0 <= self.canvas.active_cls < len(self.names) else "-"
         self.lbl_info.setText(
             f"Görsel {cur}  |  Kutu: {len(self.canvas.boxes)}  |  Aktif sınıf: {cls}  |  "
-            f"İşlenen: {done}/{len(self.images)}"
+            f"İşlenen: {done}/{len(self.all_imgs)}"
         )
+
+    def closeEvent(self, e):
+        self.save_current()
+        if 0 <= self.idx < len(self.images):
+            self.cfg["last_img"] = str(self.images[self.idx])
+        save_cfg(self.cfg)
+        super().closeEvent(e)
 
 
 def main():
